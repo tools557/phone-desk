@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const fs = require('node:fs');
 
-function browser({search='',clock=performance}={}) {
+function browser({search='',clock=performance,options}={}) {
   const result = {types:[], sent:[], paused:0, ended:[], drawn:0, closed:0, decoders:[], layouts:0};
   const context = {
     URL, atob, performance:clock, setTimeout, clearTimeout, window:{devicePixelRatio:2},
@@ -37,7 +37,7 @@ function browser({search='',clock=performance}={}) {
   result.pixels=new Uint8ClampedArray(192*384*4);
   result.open=()=>{
     result.player=context.openVideo('/api/phone/video?session=test',result.canvas,
-      idle=>{if(idle) result.confirmed=true;},reason=>result.ended.push(reason),()=>result.paused++);
+      idle=>{if(idle) result.confirmed=true;},reason=>result.ended.push(reason),()=>result.paused++,options);
   };
   result.open();
   result.message=data=>result.socket.onmessage({data});
@@ -70,6 +70,33 @@ test('gray padding is removed on the current frame only, preserving the touch ar
     b.width=2816; b.height=1296;
     assert.deepEqual(draw(2816,1296),[0,0,2816,1296,0,0,2816,1296]);
   } finally { b.player.stop(); }
+});
+
+test('only an opted-in canvas is sized to the active crop, unless legacy scaling is requested',()=>{
+  for(const [options,search,native] of [
+    [{native:true},'',true],[{native:true},'?legacyScale=1',false],[undefined,'',false]
+  ]) {
+    const b=browser({options,search});
+    function draw(width,height,w,h) {
+      b.width=width; b.height=height;
+      b.pixels=new Uint8ClampedArray(width*height/4);
+      b.pixels.fill(128);
+      for(let y=0;y<h/4;y++) b.pixels.fill(0,y*width,y*width+w);
+      b.message(Uint8Array.of(0,5).buffer);
+      const [dw,dh]=native?[w,h]:[width,height];
+      assert.deepEqual(b.rect,[0,0,w,h,0,0,dw,dh]);
+      assert.deepEqual([b.canvas.width,b.canvas.height],[dw,dh]);
+      assert.deepEqual([b.canvas.decodedWidth,b.canvas.decodedHeight],
+        native?[width,height]:[undefined,undefined]);
+    }
+    try {
+      b.configure();
+      draw(832,1808,720,1280);
+      draw(832,1808,712,1280);
+      draw(832,1808,832,1808);
+      draw(1808,832,1280,720);
+    } finally { b.player.stop(); }
+  }
 });
 
 test('a mosaic with consecutive timestamps is held until a clean picture on the same socket',()=>{
@@ -321,8 +348,8 @@ async function desk() {
       if(d.offline) throw Error();
       return {json:async()=>({phones:d.phones.map(p=>({...p}))})};
     },
-    openVideo(path,canvas,frame,end,pause) {
-      const stream={path,frame,end,pause,stop(){this.stopped=true;}};
+    openVideo(path,canvas,frame,end,pause,options) {
+      const stream={path,frame,end,pause,options,stop(){this.stopped=true;}};
       streams.push(stream);
       return stream;
     }
@@ -440,6 +467,27 @@ test('never replay input after a stall, changed screen, cancellation or release 
     d.streams.at(-1).frame(false);
     assert.deepEqual(d.requests,[],reason);
     assert.match(d.elements.hint.textContent,/not sent|cancelled/i,reason);
+  }
+});
+
+test('crop changes keep the layout and press, but a new decoded size or bounds cancels it',async()=>{
+  for(const change of ['crop','rotated','bounds']) {
+    const d=await desk(), e=pointer(d), screen=e.currentTarget, stream=d.streams[0];
+    assert.equal(stream.options.native,true);
+    const style={};
+    screen.style={getPropertyValue:name=>style[name],setProperty(name,value){style[name]=value;}};
+    Object.assign(screen,{width:720,height:1280,decodedWidth:832,decodedHeight:1808});
+    stream.frame(false);
+    assert.equal(style['--ratio'],String(832/1808));
+    screen.onpointerdown(e);
+    screen.width=712;
+    if(change==='rotated') Object.assign(screen,{decodedWidth:1808,decodedHeight:832});
+    if(change==='bounds') screen.getBoundingClientRect=()=>({left:0,top:0,width:350,height:700});
+    stream.frame(false);
+    assert.equal(style['--ratio'],String(change==='rotated'?1808/832:832/1808));
+    await d.fire('pointerup',e);
+    assert.equal(d.requests.length,change==='crop'?1:0,change);
+    if(change!=='crop') assert.match(d.elements.hint.textContent,/Screen resized/);
   }
 });
 

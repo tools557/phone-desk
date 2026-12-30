@@ -38,6 +38,11 @@ function fitScreen(screen,width,height) {
   const ratio=String(width/height);
   if(screen.style.getPropertyValue('--ratio')!==ratio) screen.style.setProperty('--ratio',ratio);
 }
+// A native video canvas is sized to its crop, which can vary between frames.
+// Use the decoded size for layout and for detecting a changed screen.
+function pictureSize(screen) {
+  return {width:screen.decodedWidth??screen.width,height:screen.decodedHeight??screen.height};
+}
 function focusView(enabled) {
   cancelResized();
   focused=enabled;
@@ -155,8 +160,8 @@ async function state() {
       $('unavailable').textContent='Starting iPhone video…';
       stream=openVideo(api(p,'video'), $('display'), idle=>{
         if(retryVideoAt) { retryVideoAt=0; issue(); }
-        const screen=$('display');
-        fitScreen(screen,screen.width,screen.height);
+        const screen=$('display'), {width,height}=pictureSize(screen);
+        fitScreen(screen,width,height);
         screen.hidden=false;
         receivedFrame();
         if(!idle) detectScroll?.(phone,$('display'));
@@ -167,7 +172,7 @@ async function state() {
           retryVideoAt=performance.now()+3000;
           issue('Retrying live video. If this persists, use a browser with HEVC support.');
         }
-      }, ()=>pausePreview(true));
+      }, ()=>pausePreview(true), {native:true});
     }
     renderAccounts?.(p);
     history(p);
@@ -204,7 +209,7 @@ function pointerDown(e) {
   if(phone?.touchBlocker) return cancelInput(phone.touchBlocker);
   if(!ready()) return cancelInput('Input not sent · Waiting for live video');
   const screen=e.currentTarget;
-  const {width,height}=screen;
+  const {width,height}=pictureSize(screen);
   const g={phone,number,screen,width,height,bounds:screen.getBoundingClientRect(),points:point(e,screen),time:performance.now(),id:e.pointerId};
   screen.setPointerCapture(e.pointerId);
   gesture=g;
@@ -220,8 +225,8 @@ async function pointerUp(e) {
   if(!g || e.pointerId!==g.id) return;
   gesture=null;
   if(!ready()) return cancelInput('Input not sent · Waiting for live video');
-  const bounds=g.screen.getBoundingClientRect();
-  if(g.screen.hidden || g.width!==g.screen.width || g.height!==g.screen.height ||
+  const bounds=g.screen.getBoundingClientRect(), {width,height}=pictureSize(g.screen);
+  if(g.screen.hidden || g.width!==width || g.height!==height ||
       ['left','top','width','height'].some(side=>Math.abs(bounds[side]-g.bounds[side])>.5))
     return cancelInput('Input not sent · Screen resized');
   const end=point(e,g.screen);

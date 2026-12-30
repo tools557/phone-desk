@@ -5,6 +5,8 @@
 const videoDiagnostics=new URL(location.href).searchParams.get('diagnostics')==='1'
   ? createVideoDiagnostics() : null;
 if(videoDiagnostics) window.phoneDeskDiagnostics=Object.freeze({snapshot:videoDiagnostics.snapshot});
+// ?legacyScale=1 restores the resize to the decoded frame size for comparison.
+const legacyScale=new URL(location.href).searchParams.get('legacyScale')==='1';
 
 function createVideoDiagnostics() {
   const round=n=>Math.round(n*100)/100;
@@ -140,7 +142,7 @@ function blockEdges(pixels,width,height) {
   return Math.min(vertical,horizontal,(vertical+horizontal)/3)/(2*count);
 }
 
-function frameRenderer(canvas,stats) {
+function frameRenderer(canvas,stats,native) {
   const output=canvas.getContext('2d');
   const probe=document.createElement('canvas');
   const sample=probe.getContext('2d',{willReadFrequently:true});
@@ -170,13 +172,20 @@ function frameRenderer(canvas,stats) {
     } catch {
       // A readback failure must not interrupt video or reuse an old crop.
     }
-    if(canvas.width!==w || canvas.height!==h) {
-      canvas.width=w;
-      canvas.height=h;
-    }
     const [sw,sh]=bounds || [w,h];
-    // Keep the canvas footprint and normalized touch coordinates unchanged.
-    output.drawImage(frame,0,0,sw,sh,0,0,w,h);
+    // A native canvas holds just the active pixels, so CSS scales them once.
+    // The page lays it out with the decoded size, which keeps its footprint
+    // and normalized touch coordinates unchanged.
+    const [dw,dh]=native ? [sw,sh] : [w,h];
+    if(canvas.width!==dw || canvas.height!==dh) {
+      canvas.width=dw;
+      canvas.height=dh;
+    }
+    if(native) {
+      canvas.decodedWidth=w;
+      canvas.decodedHeight=h;
+    }
+    output.drawImage(frame,0,0,sw,sh,0,0,dw,dh);
     stats?.picture(w,h,sw,sh);
     return true;
   };
@@ -184,13 +193,13 @@ function frameRenderer(canvas,stats) {
 
 // The first byte is the pymobiledevice3 access-unit type. A configuration
 // message precedes every key frame, including after a device rotation.
-function openVideo(path, canvas, onFrame, onEnd, onPause=()=>{}) {
+function openVideo(path, canvas, onFrame, onEnd, onPause=()=>{}, {native=false}={}) {
   const url = new URL(path, location.href);
   url.protocol = 'ws:';
   const socket = new WebSocket(url);
   socket.binaryType = 'arraybuffer';
   const stats = videoDiagnostics?.stream(canvas);
-  const draw = frameRenderer(canvas,stats);
+  const draw = frameRenderer(canvas,stats,native && !legacyScale);
   let decoder, config, settings, stopped=false, paused=false, timestamp=0;
   let keyTime=-1, drawnTime=-1, damaged=0, nextRequest=0;
   // The server tries to repair a silent stream for six seconds. Give it
