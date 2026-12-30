@@ -44,6 +44,9 @@ function createVideoDiagnostics() {
   const totals={streams:0,framesDrawn:0,idleReports:0,damageRejects:0,refreshes:0,
     unexpectedEnds:0,reconnects:0};
   const pauses={stream:0,damage:0};
+  // Why the server paused the stream. These always add up to pauses.stream.
+  // The keys are fixed, so a server value is never stored as sent.
+  const pauseReasons=new Map([['resolution-change',0],['missing-picture',0],['unspecified',0]]);
   // Canvases whose last stream ended without stop() being requested.
   const lost=new WeakSet();
 
@@ -77,7 +80,12 @@ function createVideoDiagnostics() {
         totals.idleReports++;
         if(gap==='motion') gap='idle';
       },
-      pause(reason) { pauses[reason]++; gap='interrupted'; },
+      pause(source) { pauses[source]++; gap='interrupted'; },
+      // Older servers send no reason.
+      pauseReason(reason) {
+        const key=pauseReasons.has(reason) ? reason : 'unspecified';
+        pauseReasons.set(key,pauseReasons.get(key)+1);
+      },
       reject() { totals.damageRejects++; },
       refresh() { totals.refreshes++; },
       ended() { totals.unexpectedEnds++; lost.add(canvas); }
@@ -85,6 +93,7 @@ function createVideoDiagnostics() {
   }
   return {stream,snapshot:()=>({
     version:1,...totals,pauses:{...pauses},
+    pauseReasons:Object.fromEntries(pauseReasons),
     decodedSizes:decoded.snapshot(),crops:crops.snapshot(),
     display:{cssAtDpr:css.snapshot(),devicePixels:devicePixels.snapshot()},
     gapsMs:{motion:gaps.motion.snapshot(),idle:gaps.idle.snapshot(),
@@ -271,9 +280,12 @@ function openVideo(path, canvas, onFrame, onEnd, onPause=()=>{}, {native=false}=
     try {
       if (typeof data==='string') {
         if (config===data) return;
-        const {codec,description,idle,paused:hold}=JSON.parse(data);
+        const {codec,description,idle,paused:hold,pauseReason}=JSON.parse(data);
         if (hold===true) {
-          if (!paused) stats?.pause('stream');
+          if (!paused) {
+            stats?.pause('stream');
+            stats?.pauseReason(pauseReason);
+          }
           paused=true;
           onPause();
           return;

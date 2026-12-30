@@ -47,7 +47,8 @@ class CoreDeviceTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsInstance(await config, dict)
             self.assertEqual(await anext(viewer), key[4:])
             self.assertEqual(await anext(viewer), clean[4:])
-            self.assertEqual(await anext(viewer), {'paused': True})
+            self.assertEqual(await anext(viewer),
+                             {'paused': True, 'pauseReason': 'resolution-change'})
             request.assert_called_with(reason='resolution-change')
             self.assertIn('codec', await anext(viewer))
             self.assertEqual(await anext(viewer), b'\x02' + key[5:])
@@ -364,7 +365,8 @@ class CoreDeviceTests(unittest.IsolatedAsyncioTestCase):
                         wire.put_nowait(struct.pack('!BBHII',128,224,seq,seq*800,11) +
                                         bytes.fromhex(prefix + 'fe208081'))
                     feed(13)
-                    self.assertEqual(await anext(viewer), {'paused': True})
+                    self.assertEqual(await anext(viewer),
+                                     {'paused': True, 'pauseReason': 'missing-picture'})
                     self.assertIn('codec', await anext(viewer))
                     self.assertEqual((await anext(viewer))[0], 2)
                     self.assertEqual((await anext(viewer))[0], 1)
