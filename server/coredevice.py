@@ -351,7 +351,7 @@ class Video:
                         if queue.empty():
                             state.mark_needs_key(asyncio.get_running_loop().time())
                         s._request_recovery_idr(reason=reason)
-                        yield {'paused': True}
+                        yield {'paused': True, 'pauseReason': reason}
                         continue
                 else:
                     geometry = display_geometry(packet)

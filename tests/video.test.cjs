@@ -264,6 +264,34 @@ test('diagnostics separate motion, idle and interrupted gaps',()=>{
   } finally { b.player.stop(); }
 });
 
+test('diagnostics tally known pause reasons and never store other values',()=>{
+  const b=diagnosed();
+  const hold=pauseReason=>b.message(JSON.stringify({paused:true,pauseReason}));
+  try {
+    b.configure(); b.send(0);
+    assert.deepEqual(b.snapshot().pauseReasons,
+      {'resolution-change':0,'missing-picture':0,unspecified:0});
+    // A repeated notice belongs to the same pause.
+    hold('resolution-change'); hold('missing-picture'); b.send(2);
+    hold('missing-picture'); b.send(2);
+    hold('missing-picture'); b.send(2);
+    // The first is an older server, which sends no reason at all.
+    const others=[undefined,null,'','phone-00000001','__proto__','constructor',7,
+      ['missing-picture'],{id:'x'}];
+    for(const value of others) { hold(value); b.send(2); }
+    const s=b.snapshot();
+    assert.deepEqual(s.pauseReasons,
+      {'resolution-change':1,'missing-picture':2,unspecified:others.length});
+    assert.deepEqual(s.pauses,{stream:3+others.length,damage:0});
+    assert.equal(s.framesDrawn,4+others.length);
+    assert.equal(s.gapsMs.interrupted.count,3+others.length);
+    assert.equal(b.paused,4+others.length);
+    assert.deepEqual(b.ended,[]);
+    b.context.window.phoneDeskDiagnostics.snapshot().pauseReasons.unspecified=99;
+    assert.equal(b.snapshot().pauseReasons.unspecified,others.length);
+  } finally { b.player.stop(); }
+});
+
 test('diagnostics report sizes, crop, draw time and queue depth with throttled layout reads',()=>{
   const b=diagnosed();
   b.width=1296; b.height=2816;
@@ -307,6 +335,7 @@ test('diagnostics count damage, refreshes and reconnects without identifiers',()
     assert.equal(s.damageRejects,3);
     assert.equal(s.refreshes,1);
     assert.deepEqual(s.pauses,{stream:0,damage:1});
+    assert.deepEqual(s.pauseReasons,{'resolution-change':0,'missing-picture':0,unspecified:0});
     assert.deepEqual([s.streams,s.unexpectedEnds,s.reconnects],[3,1,1]);
     assert.equal(s.framesDrawn,1);
     assert.doesNotMatch(JSON.stringify(s),/session|phone|api|127\.0\.0\.1|hev1/i);
