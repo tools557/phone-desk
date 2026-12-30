@@ -9,6 +9,12 @@ UID = '00000001-0000000000000002'
 USB = b'+-o iPhone\n"USB Product Name" = "iPhone"\n"USB Serial Number" = "000000010000000000000002"'
 
 
+def native_entry(metadata=None, **changes):
+    values = {'UniqueDeviceID': UID, 'ProductVersion': '27.2.1', 'DeviceName': 'Joe'}
+    return {'udid': UID, 'virtual': False, 'authState': {'rawCase': 'authenticated'},
+            'deviceKVSData': {'NULL': values | (metadata or {})}} | changes
+
+
 class CoreDeviceTests(unittest.IsolatedAsyncioTestCase):
     async def test_resolution_change_without_a_key_breaks_the_reference_chain(self):
         from server.coredevice import Video, picture_order_bits, picture_number
@@ -257,6 +263,103 @@ class CoreDeviceTests(unittest.IsolatedAsyncioTestCase):
              patch('server.devices.usb_version', return_value=('Joe', 27), create=True):
             self.assertEqual((await discover({}, []))[UID], ('Joe', 'coredevice'))
             command.assert_awaited_once()
+
+    async def test_native_lookup_reads_exact_metadata_without_a_tunnel(self):
+        from server import coredevice as core
+        other = native_entry(udid='other', metadata={'UniqueDeviceID': 'other', 'DeviceName': 'Ann'})
+        with patch.dict('os.environ', PHONE_DESK_TUNNEL='native'), \
+             patch.object(core, 'create_using_usbmux', side_effect=OSError('not listed')) as usb, \
+             patch.object(core, 'browse_native_devices', new_callable=AsyncMock,
+                          return_value=[other, native_entry()]) as browse, \
+             patch.object(core, 'parse_device_kvs_data', side_effect=lambda raw: raw) as parse, \
+             patch.object(core, 'NativeRemotedTunnel') as native, \
+             patch.object(core, 'UserspaceRsdTunnel') as userspace:
+            self.assertEqual(await core.usb_version(UID), ('Joe', 27))
+            usb.assert_awaited_once_with(serial=UID, connection_type='USB', autopair=False)
+            browse.assert_awaited_once_with(timeout=0.5)
+            parse.assert_called_once_with(native_entry()['deviceKVSData'])
+            native.assert_not_called()
+            userspace.assert_not_called()
+
+    async def test_native_lookup_keeps_the_usb_failure_when_unverified(self):
+        from server import coredevice as core
+        failure = OSError('not listed')
+        cases = {
+            'missing': [],
+            'wrong udid': [native_entry(udid='wrong')],
+            'duplicate': [native_entry(), native_entry()],
+            'unauthenticated duplicate': [
+                native_entry(), native_entry(authState={'rawCase': 'unauthenticated'})],
+            'unauthenticated': [native_entry(authState={'rawCase': 'unauthenticated'})],
+            'no auth state': [native_entry(authState=None)],
+            'virtual': [native_entry(virtual=True)],
+            'virtual unknown': [native_entry(virtual=None)],
+            'no metadata': [native_entry(deviceKVSData={})],
+            'wrong metadata id': [native_entry(metadata={'UniqueDeviceID': 'wrong'})],
+            'old version': [native_entry(metadata={'ProductVersion': '26.4'})],
+            'bad version': [native_entry(metadata={'ProductVersion': ''})],
+            'no version': [native_entry(metadata={'ProductVersion': None})],
+            'empty name': [native_entry(metadata={'DeviceName': ''})],
+            'no name': [native_entry(metadata={'DeviceName': None})],
+        }
+        with patch.dict('os.environ', PHONE_DESK_TUNNEL='native'), \
+             patch.object(core, 'create_using_usbmux', side_effect=failure), \
+             patch.object(core, 'browse_native_devices', new_callable=AsyncMock) as browse, \
+             patch.object(core, 'parse_device_kvs_data', side_effect=lambda raw: raw), \
+             patch.object(core, 'NativeRemotedTunnel') as tunnel:
+            for label, entries in cases.items():
+                with self.subTest(label):
+                    browse.return_value = entries
+                    with self.assertRaises(OSError) as caught:
+                        await core.usb_version(UID)
+                    self.assertIs(caught.exception, failure)
+            for error in (TimeoutError(), ValueError('browse failed')):
+                with self.subTest(error=error):
+                    browse.side_effect = error
+                    with self.assertRaises(OSError) as caught:
+                        await core.usb_version(UID)
+                    self.assertIs(caught.exception, failure)
+            tunnel.assert_not_called()
+
+    async def test_native_lookup_is_skipped_unless_usb_fails_in_native_mode(self):
+        from server import coredevice as core
+        with patch.dict('os.environ', PHONE_DESK_TUNNEL='native') as env, \
+             patch.object(core, 'create_using_usbmux') as usb, \
+             patch.object(core, 'browse_native_devices', new_callable=AsyncMock) as browse:
+            device = usb.return_value.__aenter__.return_value
+            device.udid, device.product_version = UID, '26.4'
+            device.all_values = {'DeviceName': 'Joe'}
+            self.assertEqual(await core.usb_version(UID), ('Joe', 26))
+            device.udid = 'wrong'
+            with self.assertRaisesRegex(ValueError, 'trust this Mac'):
+                await core.usb_version(UID)
+            usb.side_effect = asyncio.CancelledError()
+            with self.assertRaises(asyncio.CancelledError):
+                await core.usb_version(UID)
+            usb.side_effect = OSError('not listed')
+            env['PHONE_DESK_TUNNEL'] = 'userspace'
+            with self.assertRaisesRegex(OSError, 'not listed'):
+                await core.usb_version(UID)
+            del env['PHONE_DESK_TUNNEL']
+            with self.assertRaisesRegex(OSError, 'not listed'):
+                await core.usb_version(UID)
+            browse.assert_not_called()
+
+    async def test_native_lookup_preserves_cancellation(self):
+        from server import coredevice as core
+        browsing = asyncio.Event()
+        async def hang(**_):
+            browsing.set()
+            await asyncio.Event().wait()
+        with patch.dict('os.environ', PHONE_DESK_TUNNEL='native'), \
+             patch.object(core, 'create_using_usbmux', side_effect=OSError('not listed')), \
+             patch.object(core, 'browse_native_devices', side_effect=hang):
+            task = asyncio.create_task(core.usb_version(UID))
+            async with asyncio.timeout(2):
+                await browsing.wait()
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
 
     async def test_bound_legacy_phone_opens_without_a_second_capture_helper(self):
         import tempfile

@@ -17,7 +17,8 @@ from pymobiledevice3.remote.core_device.screen_capture_service import ScreenCapt
 from pymobiledevice3.remote.core_device.screen_stream import (
     ScreenStreamServer, _SubState, _hevc_rbsp, hevc_decoder_configuration_record,
 )
-from pymobiledevice3.remote.native_tunnel import NativeRemotedTunnel
+from pymobiledevice3.remote.native_tunnel import NativeRemotedTunnel, browse_native_devices
+from pymobiledevice3.remote.remote_service_discovery import parse_device_kvs_data
 from pymobiledevice3.remote.userspace_tunnel import UserspaceRsdTunnel
 from pymobiledevice3.services.mobile_image_mounter import PersonalizedImageMounter
 
@@ -64,11 +65,47 @@ async def ensure_developer_image(uid, *, restart=False):
 
 
 async def usb_version(uid):
-    async with asyncio.timeout(4):
-        async with await create_using_usbmux(serial=uid, connection_type='USB', autopair=False) as device:
-            if device.udid != uid:
-                raise ValueError('Unlock the iPhone and trust this Mac.')
-            return device.all_values.get('DeviceName') or 'iPhone', int(device.product_version.split('.')[0])
+    wrong_device = False
+    try:
+        async with asyncio.timeout(4):
+            async with await create_using_usbmux(serial=uid, connection_type='USB', autopair=False) as device:
+                if device.udid != uid:
+                    wrong_device = True
+                    raise ValueError('Unlock the iPhone and trust this Mac.')
+                return device.all_values.get('DeviceName') or 'iPhone', int(device.product_version.split('.')[0])
+    except Exception:
+        if wrong_device or os.getenv('PHONE_DESK_TUNNEL') != 'native':
+            raise
+        # usbmux can omit attached iOS 27 phones that macOS still lists. The
+        # caller already matched this UDID to a physical USB device. Never open
+        # a tunnel here: a second one fails while the phone is streaming.
+        found = None
+        try:
+            async with asyncio.timeout(4):
+                found = native_identity(await browse_native_devices(timeout=0.5), uid)
+        except Exception as exc:
+            log.debug('Native version lookup failed (%s)', type(exc).__name__)
+        if found is None:
+            raise
+        return found
+
+
+def native_identity(entries, uid):
+    """Return (name, major) for one authenticated physical iOS 27+ device, or None."""
+    matches = [entry for entry in entries if entry.get('udid') == uid]
+    if len(matches) != 1:
+        return None
+    entry = matches[0]
+    if entry.get('virtual') is not False or entry['authState']['rawCase'] != 'authenticated':
+        return None
+    metadata = parse_device_kvs_data(entry.get('deviceKVSData')).get('NULL', {})
+    if metadata.get('UniqueDeviceID') != uid:
+        return None
+    name = metadata.get('DeviceName')
+    major = int(metadata['ProductVersion'].split('.')[0])
+    if major < 27 or not isinstance(name, str) or not name.strip():
+        return None
+    return name, major
 
 
 @contextlib.asynccontextmanager
